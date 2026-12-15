@@ -1,10 +1,3 @@
---[[
-	Flux Hub — Apple Liquid Glass (Midnight Cobalt Edition), self-contained
-	Smooth Liquid-Glass orbiting light · Three-Slanted-Bars logo (Top-Right & Dynamic Island)
-	Dynamic Island hover telemetry (Date, Game, FPS, Ping) · Directional Tab Animations
-	Run in executor / Studio.
-]]
-
 local ContextActionService = game:GetService("ContextActionService")
 local Players            = game:GetService("Players")
 local TweenService       = game:GetService("TweenService")
@@ -3096,10 +3089,109 @@ function Library:CreateWindow(cfg)
 					})
 				end
 
+
+				-- Arsenal / Airflow compatibility
+				G.AddToggle = G.AddCheckbox
+				function G:AddParagraph(title, content)
+					self:AddLabel(tostring(title or ""))
+					if content and tostring(content) ~= "" then
+						self:AddLabel(tostring(content))
+					end
+				end
+				function G:CreateToggle(o)
+					o = o or {}
+					return self:AddCheckbox({
+						Name = o.Name or o.Text or "Toggle",
+						Default = o.Default or o.CurrentValue,
+						Flag = o.Flag,
+						Callback = o.Callback,
+					})
+				end
+				function G:CreateSlider(o)
+					o = o or {}
+					return self:AddSlider({
+						Name = o.Name or "Slider",
+						Min = o.Min or o.Range and o.Range[1],
+						Max = o.Max or o.Range and o.Range[2],
+						Default = o.Default or o.CurrentValue,
+						Suffix = o.Suffix or o.Suffixing,
+						Flag = o.Flag,
+						Callback = o.Callback,
+					})
+				end
+				function G:CreateDropdown(o)
+					o = o or {}
+					return self:AddDropdown({
+						Name = o.Name or "Dropdown",
+						Options = o.Options or o.Values or {},
+						Default = o.Default or o.CurrentOption,
+						Flag = o.Flag,
+						Callback = o.Callback,
+					})
+				end
+				function G:CreateButton(o)
+					o = type(o) == "string" and { Name = o } or (o or {})
+					return self:AddButton(o)
+				end
+				function G:CreateLabel(o)
+					if type(o) == "string" then return self:AddLabel(o) end
+					return self:AddLabel((o and (o.Text or o.Name)) or "")
+				end
+				function G:CreateInput(o)
+					o = o or {}
+					return self:AddTextbox({
+						Name = o.Name or "Input",
+						Default = o.Default or o.CurrentValue or "",
+						Placeholder = o.Placeholder or o.PlaceholderText,
+						Flag = o.Flag,
+						Callback = o.Callback,
+					})
+				end
+				function G:CreateKeybind(o)
+					o = o or {}
+					return self:AddKeybind({
+						Name = o.Name or "Keybind",
+						Default = o.Default or o.CurrentKeybind,
+						Flag = o.Flag,
+						Callback = o.Callback,
+					})
+				end
+				function G:CreateColorPicker(o)
+					o = o or {}
+					return self:AddColorPicker({
+						Name = o.Name or "Color",
+						Default = o.Default or o.Color,
+						Flag = o.Flag,
+						Callback = o.Callback,
+					})
+				end
+
+
 				return G
 			end
 
-			table.insert(Tab.Subtabs, Sub)
+			
+			function Sub:AddLeftGroupbox(name, opts)
+				opts = type(opts) == "table" and opts or {}
+				local title = type(name) == "string" and name or (opts.Name or "Group")
+				return self:AddGroup(title, opts.Icon, "Left", opts.Height)
+			end
+			function Sub:AddRightGroupbox(name, opts)
+				opts = type(opts) == "table" and opts or {}
+				local title = type(name) == "string" and name or (opts.Name or "Group")
+				return self:AddGroup(title, opts.Icon, "Right", opts.Height)
+			end
+			function Sub:AddGroupbox(name, opts)
+				opts = type(opts) == "table" and opts or {}
+				local side = (opts.Side or "Left")
+				if type(side) == "string" and side:lower():find("right") then
+					return self:AddRightGroupbox(name, opts)
+				end
+				return self:AddLeftGroupbox(name, opts)
+			end
+			Sub.CreateGroupbox = Sub.AddGroupbox
+
+table.insert(Tab.Subtabs, Sub)
 			layoutSubs()
 			if Window.CurrentTab == Tab and not Tab.Current then
 				Sub:Select(true, 12)
@@ -3115,7 +3207,22 @@ function Library:CreateWindow(cfg)
 			return Tab._default:AddGroup(...)
 		end
 
-		table.insert(Window.Tabs, Tab)
+		
+		function Tab:AddLeftGroupbox(name, opts)
+			self._default = self._default or self:AddSubtab("General")
+			return self._default:AddLeftGroupbox(name, opts)
+		end
+		function Tab:AddRightGroupbox(name, opts)
+			self._default = self._default or self:AddSubtab("General")
+			return self._default:AddRightGroupbox(name, opts)
+		end
+		function Tab:AddGroupbox(name, opts)
+			self._default = self._default or self:AddSubtab("General")
+			return self._default:AddGroupbox(name, opts)
+		end
+		Tab.CreateGroupbox = Tab.AddGroupbox
+
+table.insert(Window.Tabs, Tab)
 		if not Window.CurrentTab then Tab:Select() end
 		return Tab
 	end
