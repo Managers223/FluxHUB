@@ -1,3 +1,10 @@
+--[[
+	Flux Hub — Apple Liquid Glass (Midnight Cobalt Edition), self-contained
+	Smooth Liquid-Glass orbiting light · Three-Slanted-Bars logo (Top-Right & Dynamic Island)
+	Dynamic Island hover telemetry (Date, Game, FPS, Ping) · Directional Tab Animations
+	Run in executor / Studio.
+]]
+
 local ContextActionService = game:GetService("ContextActionService")
 local Players            = game:GetService("Players")
 local TweenService       = game:GetService("TweenService")
@@ -249,12 +256,7 @@ local LogoWaiters = {}
 
 local function ResolveLogoImage(callback)
     -- Optional uploaded Roblox image asset; otherwise use the built-in vector logo.
-    local asset = CachedLogoAsset or StudioLogoAsset
-    if asset then
-        asset = tostring(asset)
-        if asset:match("^%d+$") then asset = "rbxassetid://" .. asset end
-        callback(asset)
-    end
+    if CachedLogoAsset then callback(CachedLogoAsset) end
 end
 
 -- Logo Widget: instant CanvasGroup-clipped slanted bars (works offline/Studio) + auto PNG swap in executors
@@ -294,18 +296,39 @@ local function BuildLogo(parent, size, zindex, props)
 		Parent = tile,
 	})
 
-    -- Simple non-clipped fallback; exact artwork requires a Roblox image asset.
-    for i, length in ipairs({0.76, 0.58, 0.32}) do
-        New("Frame", {
-            Size = UDim2.fromScale(length, 0.18),
-            Position = UDim2.fromScale(0.12, 0.12 + (i - 1) * 0.30),
-            Rotation = -12,
-            BackgroundColor3 = i == 2 and Theme.Accent or Theme.NavyDeep,
-            BorderSizePixel = 0,
-            ZIndex = zindex + 2,
-            Parent = iconBox,
-        })
-    end
+	local angle = 35
+	local rad = math.rad(angle)
+	local cosT, sinT, tanT = math.cos(rad), math.sin(rad), math.tan(rad)
+	local bh = math.max(3, math.floor(S * 0.22 + 0.5))
+	local bars = {
+		{ y = 0.08, x = 0.06, len = 0.78, col = Theme.NavyDeep },
+		{ y = 0.41, x = 0.02, len = 0.60, col = Theme.Accent },
+		{ y = 0.74, x = 0.02, len = 0.29, col = Theme.NavyDeep },
+	}
+	for _, b in ipairs(bars) do
+		local L = math.max(3, S * b.len)
+		local clipW = math.ceil(L + bh * tanT + 2)
+		local strip = New("CanvasGroup", {
+			Size = UDim2.fromOffset(clipW, bh),
+			Position = UDim2.fromOffset(math.floor(S * b.x + 0.5), math.floor(S * b.y + 0.5)),
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ZIndex = zindex + 2,
+			Parent = iconBox,
+		})
+		local wIn = L * cosT
+		local hIn = (bh + wIn * sinT) / cosT + 6
+		New("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.fromOffset(wIn, hIn),
+			Rotation = angle,
+			BackgroundColor3 = b.col,
+			BorderSizePixel = 0,
+			ZIndex = zindex + 3,
+			Parent = strip,
+		})
+	end
 
 	-- Upgrade seamlessly to the exact GitHub PNG when running in an executor
 	local img = New("ImageLabel", {
@@ -322,11 +345,7 @@ local function BuildLogo(parent, size, zindex, props)
 		if img.Parent then
 			img.Image = uri
 			img.Visible = true
-            if img.IsLoaded then iconBox.Visible = false else
-                img:GetPropertyChangedSignal("IsLoaded"):Connect(function()
-                    if img.IsLoaded then iconBox.Visible = false end
-                end)
-            end
+			iconBox.Visible = false
 		end
 	end)
 
@@ -395,13 +414,40 @@ end
 ---------------------------------------------------------------------------
 -- 120Hz Smooth Inertial Scroll + Auto-Fading Apple Scrollbar
 ---------------------------------------------------------------------------
+local scrollHandlers = setmetatable({}, { __mode = "k" })
 local function BindSmoothScroll(sf, parentSf, conns)
     sf.Active = true
     sf.ScrollingDirection = Enum.ScrollingDirection.Y
-    sf.ScrollingEnabled = true
+    sf.ScrollingEnabled = UserInputService.TouchEnabled
     sf.ScrollBarThickness = 3
     sf.ScrollBarImageColor3 = Theme.AccentLight
     sf.ScrollBarImageTransparency = 0.45
+    local target, last, moving = 0, 0, false
+    local function limit()
+        return math.max(0, sf.AbsoluteCanvasSize.Y - sf.AbsoluteWindowSize.Y)
+    end
+    scrollHandlers[sf] = function(delta)
+        if not moving then target = sf.CanvasPosition.Y end
+        local nextY = math.clamp(target + delta, 0, limit())
+        local remainder = delta - (nextY - target)
+        target = nextY
+        moving = true
+        if parentSf and scrollHandlers[parentSf] and math.abs(remainder) > 0.1 then
+            scrollHandlers[parentSf](remainder)
+        end
+    end
+    table.insert(conns, sf.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.Touch then moving = false end
+    end))
+    table.insert(conns, RunService.RenderStepped:Connect(function(dt)
+        if not moving or not sf.Parent then return end
+        target = math.clamp(target, 0, limit())
+        local y = sf.CanvasPosition.Y
+        local nextY = y + (target - y) * (1 - math.exp(-dt * 16))
+        if math.abs(target - nextY) < 0.5 then nextY = target; moving = false end
+        sf.CanvasPosition = Vector2.new(0, nextY)
+    end))
+    table.insert(conns, sf.Destroying:Connect(function() scrollHandlers[sf] = nil end))
 end
 
 ---------------------------------------------------------------------------
@@ -419,7 +465,7 @@ end
 
 function Library:CreateWindow(cfg)
 	cfg = cfg or {}
-	CachedLogoAsset = cfg.LogoAsset
+	if cfg.LogoAsset then CachedLogoAsset = cfg.LogoAsset end
 	StudioLogoAsset = cfg.LogoImage
 	local Window = { Tabs = {}, CurrentTab = nil, Minimized = false, Hidden = false }
 	local connections = {}
@@ -1533,7 +1579,7 @@ function Library:CreateWindow(cfg)
 		New("UIPadding", { PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 2) }),
 	})
 	-- Wheel navigation is scoped to the sidebar tab viewport.
-	tabList.ScrollingEnabled = true
+	tabList.ScrollingEnabled = UserInputService.TouchEnabled
 	tabList.Active = true
 	local tabScrollTween
 	local lastTabWheel = -math.huge
@@ -1546,6 +1592,49 @@ function Library:CreateWindow(cfg)
 		if tabScrollTween then tabScrollTween:Cancel() end
 		tabScrollTween = Tween(tabList, 0.30, { CanvasPosition = Vector2.new(0, target) }, Enum.EasingStyle.Quint)
 	end
+	local wheelAction = "FluxWheel_" .. game:GetService("HttpService"):GenerateGUID(false)
+	local function contains(obj, mouse)
+		if not obj or not obj.Parent then return false end
+		local node = obj
+		while node and node ~= gui do
+			if node:IsA("GuiObject") then
+				if not node.Visible then return false end
+				if node == obj or node.ClipsDescendants then
+					local p, size = node.AbsolutePosition, node.AbsoluteSize
+					if mouse.X < p.X or mouse.X > p.X + size.X or mouse.Y < p.Y or mouse.Y > p.Y + size.Y then return false end
+				end
+			end
+			node = node.Parent
+		end
+		return node == gui and gui.Enabled
+	end
+	ContextActionService:BindActionAtPriority(wheelAction, function(_, state, input)
+		local mouse = UserInputService:GetMouseLocation()
+		if not contains(main, mouse) and not contains(island, mouse) then return Enum.ContextActionResult.Pass end
+		if (state == Enum.UserInputState.Change or state == Enum.UserInputState.Begin) and input.Position.Z ~= 0 and main.Visible then
+			if contains(tabList, mouse) then
+				if os.clock() - lastTabWheel >= 0.045 then
+					lastTabWheel = os.clock()
+					local index = Window.CurrentTab and Window.CurrentTab._tabIndex or 1
+					local nextTab = Window.Tabs[math.clamp(index + (input.Position.Z < 0 and 1 or -1), 1, math.max(1, #Window.Tabs))]
+					if nextTab then nextTab:Select() end
+				end
+			else
+				local best, depth = nil, -1
+				for sf in pairs(scrollHandlers) do
+					if contains(sf, mouse) then
+						local d, node = 0, sf
+						while node and node ~= gui do d += 1; node = node.Parent end
+						if d > depth then best, depth = sf, d end
+					end
+				end
+				if best then scrollHandlers[best](-input.Position.Z * 68) end
+			end
+		end
+		return Enum.ContextActionResult.Sink
+	end, false, Enum.ContextActionPriority.High.Value + 100, Enum.UserInputType.MouseWheel)
+	trackConn(gui.Destroying:Connect(function() ContextActionService:UnbindAction(wheelAction) end))
+
 	-- Frosted User Profile Footer Card
 	New("Frame", {
 		Size = UDim2.fromOffset(SIDE_W - 28, 1),
@@ -1629,7 +1718,7 @@ function Library:CreateWindow(cfg)
 		Parent = statusRow,
 	}, { Corner(3) })
 	Label({
-		Text = "Limited",
+		Text = cfg.Till or "Lifetime",
 		Font = Theme.Font,
 		TextSize = 11,
 		TextColor3 = Theme.AccentLight,
@@ -2159,7 +2248,7 @@ function Library:CreateWindow(cfg)
 					New("UIPadding", { PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8), PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 2) }),
 				})
 				if UserInputService.TouchEnabled then
-                    list.ScrollingEnabled = true
+                    list.ScrollingEnabled = false
                     local layout = list:FindFirstChildOfClass("UIListLayout")
                     local function resizeGroup()
                         holder.Size = UDim2.fromOffset(COL_W, math.max(height or 0, layout.AbsoluteContentSize.Y / math.max(mainScale.Scale, 0.01) + 48))
@@ -3100,9 +3189,6 @@ function Library:CreateWindow(cfg)
 			return Sub
 		end
 
-		-- Support both spellings of the generic subtab API.
-		Tab.AddSubTab = Tab.AddSubtab
-
 		function Tab:AddGroup(...)
 			Tab._default = Tab._default or Tab:AddSubtab("General")
 			return Tab._default:AddGroup(...)
@@ -3114,7 +3200,7 @@ function Library:CreateWindow(cfg)
 	end
 
 	function Window:Destroy()
-		
+		ContextActionService:UnbindAction(wheelAction)
 		closeAllPopovers()
 		stopBars()
 		for _, c in ipairs(connections) do
@@ -3133,4 +3219,450 @@ end
 
 ---------------------------------------------------------------------------
 Library.Version = "4.0.0"
+
+---------------------------------------------------------------------------
+
+---------------------------------------------------------------------------
+-- Flux Hub compatibility layer (Aether / Linoria-style API)
+-- Rivals, Flick, SFA, Blox Strike, JJS, Arsenal
+---------------------------------------------------------------------------
+Library.Options = Library.Options or {}
+Library.Toggles = Library.Toggles or {}
+Library.Flags = Library.Flags or {}
+Library.Visible = true
+
+local function _normOpts(flagOrOpts, maybeOpts)
+	if type(flagOrOpts) == "table" and maybeOpts == nil then
+		return flagOrOpts.Flag or flagOrOpts.Name, flagOrOpts
+	end
+	local o = type(maybeOpts) == "table" and maybeOpts or {}
+	return flagOrOpts, o
+end
+
+local function _storeFlag(flag, value, isToggle)
+	if flag == nil then return end
+	Library.Flags[flag] = value
+	if isToggle then
+		local t = Library.Toggles[flag] or {}
+		t.Value = value
+		Library.Toggles[flag] = t
+	else
+		local opt = Library.Options[flag] or {}
+		opt.Value = value
+		Library.Options[flag] = opt
+	end
+end
+
+local function wrapGroup(G, title)
+	if type(G) ~= "table" then return G end
+	if G.__fluxCompat then return G end
+	G.__fluxCompat = true
+	G.Name = title
+	G.Title = title
+
+	-- Capture native methods before we shadow them
+	local rawCheckbox = G.AddCheckbox
+	local rawSlider = G.AddSlider
+	local rawDropdown = G.AddDropdown
+	local rawButton = G.AddButton
+	local rawLabel = G.AddLabel
+	local rawKeybind = G.AddKeybind
+	local rawColor = G.AddColorPicker
+	local rawTextbox = G.AddTextbox or G.AddInput
+	local rawSep = G.AddSeparator
+
+	local function bindToggle(obj, flag, default)
+		local state = { Value = default and true or false }
+		function state:Set(v)
+			v = v and true or false
+			state.Value = v
+			_storeFlag(flag, v, true)
+			if type(obj) == "table" and type(obj.Set) == "function" then
+				pcall(obj.Set, obj, v)
+			end
+		end
+		function state:Get()
+			return state.Value
+		end
+		if flag then
+			Library.Toggles[flag] = state
+			_storeFlag(flag, state.Value, true)
+		end
+		return setmetatable(state, {
+			__index = function(_, k)
+				if k == "Value_" then return state.Value end
+				return obj and obj[k]
+			end,
+		})
+	end
+
+	function G:AddToggle(flagOrOpts, maybeOpts)
+		local flag, o = _normOpts(flagOrOpts, maybeOpts)
+		local name = o.Text or o.Name or tostring(flag or "Toggle")
+		local default = o.Default
+		if default == nil then default = false end
+		local cb = o.Callback
+		local raw
+		if type(rawCheckbox) == "function" then
+			raw = rawCheckbox(self, {
+				Name = name,
+				Default = default,
+				Flag = flag,
+				Tooltip = o.Tooltip or o.Description,
+				Callback = function(v)
+					_storeFlag(flag, v, true)
+					if Library.Toggles[flag] then
+						Library.Toggles[flag].Value = v
+					end
+					if cb then task.spawn(cb, v) end
+				end,
+			})
+		end
+		return bindToggle(raw, flag, default)
+	end
+
+	function G:AddSlider(flagOrOpts, maybeOpts)
+		local flag, o = _normOpts(flagOrOpts, maybeOpts)
+		local name = o.Text or o.Name or tostring(flag or "Slider")
+		local min = o.Min or o.Minimum or 0
+		local max = o.Max or o.Maximum or 100
+		local default = o.Default
+		if default == nil then default = min end
+		local suffix = o.Suffix or o.Unit or ""
+		local cb = o.Callback
+		local raw
+		if type(rawSlider) == "function" then
+			raw = rawSlider(self, {
+				Name = name,
+				Min = min,
+				Max = max,
+				Default = default,
+				Suffix = suffix,
+				Rounding = o.Rounding or o.Round or o.Increment,
+				Flag = flag,
+				Callback = function(v)
+					_storeFlag(flag, v, false)
+					if cb then task.spawn(cb, v) end
+				end,
+			})
+		end
+		local api = {
+			Value = default,
+			Set = function(_, v)
+				_storeFlag(flag, v, false)
+				if raw and raw.Set then pcall(raw.Set, raw, v) end
+			end,
+			Get = function()
+				if raw and raw.Get then
+					local ok, v = pcall(raw.Get, raw)
+					if ok then return v end
+				end
+				return default
+			end,
+		}
+		if flag then Library.Options[flag] = api end
+		_storeFlag(flag, default, false)
+		return api
+	end
+
+	function G:AddDropdown(flagOrOpts, maybeOpts)
+		local flag, o = _normOpts(flagOrOpts, maybeOpts)
+		local name = o.Text or o.Name or tostring(flag or "Dropdown")
+		local items = o.Values or o.Items or o.List or {}
+		local default = o.Default or items[1]
+		local cb = o.Callback
+		local raw
+		if type(rawDropdown) == "function" then
+			raw = rawDropdown(self, {
+				Name = name,
+				Items = items,
+				Default = default,
+				Multi = o.Multi,
+				Flag = flag,
+				Callback = function(v)
+					_storeFlag(flag, v, false)
+					if cb then task.spawn(cb, v) end
+				end,
+			})
+		end
+		local api = {
+			Value = default,
+			Set = function(_, v)
+				_storeFlag(flag, v, false)
+				if raw and raw.Set then pcall(raw.Set, raw, v) end
+			end,
+			Get = function()
+				if raw and raw.Get then
+					local ok, v = pcall(raw.Get, raw)
+					if ok then return v end
+				end
+				return default
+			end,
+		}
+		if flag then Library.Options[flag] = api end
+		_storeFlag(flag, default, false)
+		return api
+	end
+
+	function G:AddButton(flagOrOpts, maybeOpts)
+		if type(flagOrOpts) == "string" and type(maybeOpts) == "function" then
+			if type(rawButton) == "function" then
+				return rawButton(self, { Name = flagOrOpts, Callback = maybeOpts })
+			end
+			return nil
+		end
+		local _, o = _normOpts(flagOrOpts, maybeOpts)
+		if type(flagOrOpts) == "table" then o = flagOrOpts end
+		o = o or {}
+		local name = o.Text or o.Name or "Button"
+		if type(rawButton) == "function" then
+			return rawButton(self, { Name = name, Callback = o.Callback })
+		end
+	end
+
+	function G:AddLabel(text)
+		if type(text) == "table" then
+			text = text.Text or text.Name or ""
+		end
+		if type(rawLabel) == "function" then
+			return rawLabel(self, tostring(text or ""))
+		end
+	end
+
+	function G:AddParagraph(title, body)
+		self:AddLabel(tostring(title or ""))
+		if body and body ~= "" then
+			self:AddLabel(tostring(body))
+		end
+	end
+
+	function G:AddDivider()
+		if type(rawSep) == "function" then
+			return rawSep(self)
+		end
+	end
+	function G:AddSeparator()
+		return self:AddDivider()
+	end
+
+	function G:AddKeybind(flagOrOpts, maybeOpts)
+		local flag, o = _normOpts(flagOrOpts, maybeOpts)
+		local name = o.Text or o.Name or tostring(flag or "Keybind")
+		local default = o.Default
+		local cb = o.Callback
+		local raw
+		if type(rawKeybind) == "function" then
+			raw = rawKeybind(self, {
+				Name = name,
+				Default = default,
+				Flag = flag,
+				Callback = function(k)
+					_storeFlag(flag, k, false)
+					if cb then task.spawn(cb, k) end
+				end,
+			})
+		end
+		local api = {
+			Value = default,
+			Set = function(_, k)
+				_storeFlag(flag, k, false)
+				if raw and raw.Set then pcall(raw.Set, raw, k) end
+			end,
+			Get = function()
+				if raw and raw.Get then
+					local ok, v = pcall(raw.Get, raw)
+					if ok then return v end
+				end
+				return default
+			end,
+		}
+		if flag then Library.Options[flag] = api end
+		return api
+	end
+
+	function G:AddColorPicker(flagOrOpts, maybeOpts)
+		local flag, o = _normOpts(flagOrOpts, maybeOpts)
+		local name = o.Text or o.Name or tostring(flag or "Color")
+		local default = o.Default or Color3.new(1, 1, 1)
+		local cb = o.Callback
+		local raw
+		if type(rawColor) == "function" then
+			raw = rawColor(self, {
+				Name = name,
+				Default = default,
+				Alpha = o.Alpha,
+				Flag = flag,
+				Callback = function(c, a)
+					_storeFlag(flag, c, false)
+					if cb then task.spawn(cb, c, a) end
+				end,
+			})
+		end
+		local api = {
+			Value = default,
+			Set = function(_, c, a)
+				_storeFlag(flag, c, false)
+				if raw and raw.Set then pcall(raw.Set, raw, c, a) end
+			end,
+			Get = function()
+				if raw and raw.Get then
+					local ok, v = pcall(raw.Get, raw)
+					if ok then return v end
+				end
+				return default
+			end,
+		}
+		if flag then Library.Options[flag] = api end
+		return api
+	end
+
+	function G:AddInput(flagOrOpts, maybeOpts)
+		local flag, o = _normOpts(flagOrOpts, maybeOpts)
+		local name = o.Text or o.Name or tostring(flag or "Input")
+		local default = o.Default or o.Value or ""
+		local cb = o.Callback
+		local raw
+		if type(rawTextbox) == "function" then
+			raw = rawTextbox(self, {
+				Name = name,
+				Default = default,
+				Placeholder = o.Placeholder,
+				Flag = flag,
+				Callback = function(text, enter)
+					_storeFlag(flag, text, false)
+					if cb then task.spawn(cb, text, enter) end
+				end,
+			})
+		end
+		local api = {
+			Value = default,
+			Set = function(_, v)
+				_storeFlag(flag, v, false)
+				if raw and raw.Set then pcall(raw.Set, raw, v) end
+			end,
+			Get = function()
+				if raw and raw.Get then
+					local ok, v = pcall(raw.Get, raw)
+					if ok then return v end
+				end
+				return default
+			end,
+		}
+		if flag then Library.Options[flag] = api end
+		return api
+	end
+	G.AddTextbox = G.AddInput
+
+	return G
+end
+
+local function attachTabHelpers(Tab)
+	if type(Tab) ~= "table" or Tab.__fluxTabCompat then return Tab end
+	Tab.__fluxTabCompat = true
+
+	-- Capture native methods BEFORE aliasing (prevents AddSubtab recursion)
+	local nativeAddSubtab = Tab.AddSubtab
+	local nativeAddGroup = Tab.AddGroup
+
+	if type(nativeAddSubtab) == "function" then
+		function Tab:AddSubtab(subName, subIcon)
+			local Sub = nativeAddSubtab(self, subName, subIcon)
+			return attachTabHelpers(Sub)
+		end
+		Tab.AddSubTab = Tab.AddSubtab
+		Tab.CreateSubTab = Tab.AddSubtab
+		Tab.CreateSubtab = Tab.AddSubtab
+	end
+
+	if type(nativeAddGroup) == "function" then
+		function Tab:AddGroup(...)
+			local G = nativeAddGroup(self, ...)
+			local title = select(1, ...)
+			return wrapGroup(G, title)
+		end
+	end
+
+	function Tab:AddLeftGroupbox(title, opts)
+		opts = type(opts) == "table" and opts or {}
+		local G = self:AddGroup(title, opts.Icon or opts.icon, "Left", opts.Height)
+		return wrapGroup(G, title)
+	end
+	function Tab:AddRightGroupbox(title, opts)
+		opts = type(opts) == "table" and opts or {}
+		local G = self:AddGroup(title, opts.Icon or opts.icon, "Right", opts.Height)
+		return wrapGroup(G, title)
+	end
+	function Tab:CreateGroupbox(opts)
+		opts = type(opts) == "table" and opts or { Name = tostring(opts) }
+		local G = self:AddGroup(opts.Name or opts.Title or "Group", opts.Icon, opts.Side or "Left", opts.Height)
+		return wrapGroup(G, opts.Name or opts.Title or "Group")
+	end
+	Tab.AddGroupbox = Tab.CreateGroupbox
+	return Tab
+end
+
+local _CreateWindow = Library.CreateWindow
+function Library.CreateWindow(cfg)
+	cfg = cfg or {}
+	local Window = _CreateWindow(cfg)
+	Window.Flags = Library.Flags
+	Window.Options = Library.Options
+	Window.Toggles = Library.Toggles
+
+	function Window:SetVisible(v)
+		self.Hidden = not v
+		if self.Gui then
+			self.Gui.Enabled = v and true or false
+		end
+		Library.Visible = v and true or false
+	end
+	function Window:IsVisible()
+		return not self.Hidden
+	end
+	function Window:Dialog(o)
+		o = o or {}
+		if o.Callback then task.spawn(o.Callback, true) end
+	end
+
+	local _AddTab = Window.AddTab
+	function Window:AddTab(name, icon)
+		local n, ic = name, icon
+		if type(name) == "table" then
+			n = name.Name or name.Title or "Tab"
+			ic = name.Icon or name.icon
+		end
+		local Tab = _AddTab(self, n, ic)
+		return attachTabHelpers(Tab)
+	end
+
+	-- Hook existing default tab if library pre-created one
+	if type(Window.Tabs) == "table" then
+		for _, tab in pairs(Window.Tabs) do
+			attachTabHelpers(tab)
+		end
+	end
+
+	Library.Visible = true
+	if type(Window.Notify) == "function" then
+		Library._lastNotify = function(title, content, dur)
+			return Window:Notify(title, content, dur)
+		end
+	end
+	return Window
+end
+
+function Library:Notify(title, content, dur)
+	if type(title) == "table" then
+		local o = title
+		title = o.Title or o.Name
+		content = o.Content or o.Description or o.Text
+		dur = o.Duration or o.Time
+	end
+	if type(Library._lastNotify) == "function" then
+		return Library._lastNotify(title, content, dur)
+	end
+	warn("[FluxHub]", tostring(title), tostring(content or ""))
+end
+
+
 return Library
