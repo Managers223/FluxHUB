@@ -4,13 +4,13 @@
 --[[
 ════════════════════════════════════════════════════════════════════════════
 
-   F L U X   ·   R I V A L S
+   F L U X   ·   R I V A L S 2.0 
 
    One script: the full feature engine, the cosmetic/avatar/data spoofer, and
    the music player, behind the Aether interface.
 
    Discord   https://discord.gg/pGZCyjeTfU
-   Interface https://github.com/jaylensotufffff/aether-ui-release-v1.00
+   Interface https://raw.githubusercontent.com/Managers223/Lib1/refs/heads/main/s
 
    Menu keybind: RightShift        Configs: Flux/
 
@@ -731,7 +731,7 @@ get_target = function(force)
     local bestTarget = nil
     local bestScore = math.huge
     local method = flags.target_priority or "Lowest Health"
-    local fovRadius = flags.silent_aim_anywhere and math.huge or (flags.fov_radius_smoothed or 300)
+    local fovRadius = flags.fov_radius_smoothed or 300
     if flags.aimbot_enabled and flags.aimbot_active then
         local aimRadius = flags.aimbot_radius_smoothed or 180
         if not flags.silent_aim_enabled or aimRadius > fovRadius then
@@ -752,8 +752,8 @@ get_target = function(force)
             local root = char:FindFirstChild("HumanoidRootPart")
 
             if hum and hum.Health > 0 and root and not char:FindFirstChildOfClass("ForceField") then
-                if not (flags.riot_shield_check and shield_blocks_shot(root, myRoot.Position)) then
-                    if not (flags.avoid_katana and manip_is_deflecting(char)) then
+                if not (flags.silent_check_shield and shield_blocks_shot(root, myRoot.Position)) then
+                    if not (flags.silent_check_katana and manip_is_deflecting(char)) then
                         local scrPos, onScreen = Camera:WorldToViewportPoint(root.Position)
                         local fovDist = (Vector2.new(scrPos.X, scrPos.Y) - center).Magnitude
 
@@ -2197,8 +2197,10 @@ local function updateFovCircles()
     if aCirc then
         if flags.aimbot_enabled and flags.aimbot_visualise_range then
             dset(aCirc, "Position", center)
-            dset(aCirc, "Radius", flags.aimbot_radius_smoothed or 90)
-            dset(aCirc, "Color", rgb(120, 180, 255))
+            dset(aCirc, "Radius", flags.aimbot_radius_smoothed or 180)
+            dset(aCirc, "Color", flags.aimbot_fov_color or rgb(120, 180, 255))
+            dset(aCirc, "Filled", flags.aimbot_fov_filled == true)
+            dset(aCirc, "Transparency", flags.aimbot_fov_filled and 0.25 or 1)
             dset(aCirc, "Visible", true)
         else
             dset(aCirc, "Visible", false)
@@ -3716,51 +3718,40 @@ local function reapplyFpsBoost()
 end
 
 --[[
-    Aim application.
+    Aim engine - Elisium port.
 
-    Rivals decides a hit on the client and tells the server what it decided, so an aim has to
-    speak where the game looks. Three places carry the answer, and all three are bent to the same
-    point the frame the target is locked:
+    Rivals decides a hit on the client and tells the server what it decided, so the aim has to
+    speak where the game looks. The three combat features below are the Elisium implementations,
+    lifted onto this hub's flags and modules:
 
-      * Utility.Raycast - the shot the game takes with the caller's own aim point. A sentinel mode
-        marks the call that has none, and the wrapper hands it the nearest body's head.
-      * GameplayUtility:GetEntitiesFromRaycast - the entity ray query a gun walks with.
-      * workspace:Raycast, the legacy FindPartOnRay forms, and the FireServer payload - the
-        tracer, the impact maths, and the weapons that replicate a raw ray.
+      * Silent aim hooks Gun.StartShooting and rewrites the shot payload the game just built. The
+        origin and target CFrames are encoded with Utility:EncodeCFrame under the same utf8 keys
+        the game reads, so the server resolves the shot on the body the hub picked.
+      * Aimbot runs on PreRender and hands the turn to CameraController:MimicRotation, the camera
+        pass the game itself uses, so the turn survives the frame.
+      * Triggerbot walks the camera ray the way the game does and presses the fighter's own
+        StartShooting input.
 
-    The visible aimbot is one camera turn per Heartbeat. Rivals rebuilds the camera every render
-    from PlayerScripts.Controllers.CameraController, so the turn is written before that rebuild and
-    is what the frame draws. Nothing is re-run on the render step.
+    Target choice is Elisium's: closest part or fixed part, inside the FOV circle, through the
+    katana/shield/wall checks, on the same team and environment only.
 ]]
 
-local fluxCaller = checkcaller or function()
-    return false
-end
-
-local aimState = {
-    silentPos = nil, -- where the next shot points; refreshed once a frame, read by the hooks
-    scanning = false, -- the hub's own probe raycasts must not be bent by the hub
-    lock = nil, -- the player the aim is committed to, so the aim does not hop between two bodies
-    cameraWrite = nil, -- the frame the turn wants drawn; written after the game's own camera pass
-}
-
--- Within this cone the camera is already on the target; correcting again is the jitter that
--- reads as an aim which cannot settle.
-local aimDeadzone = math.cos(math.rad(0.15))
-
--- Rivals' own modules. Requiring a ModuleScript can yield and this runs from the render loop,
--- so the lookup happens once on a spawned thread and the aim simply waits for it.
 local aimRival = {
     status = "idle",
     retryAt = 0,
     gameplay = nil,
     fighter = nil,
     utility = nil,
+    gun = nil,
+    camera = nil,
 }
 
+local aimHooks = { shot = nil, scope = nil }
+local aimPreConn = nil
+
 local function aimCamera()
-    -- Workspace.CurrentCamera is replaced whenever the character resets, so the capture made
-    -- at load goes stale and every aim reading after it points at a dead camera.
+    -- Workspace.CurrentCamera is replaced whenever the character resets, so the capture made at
+    -- load goes stale and every aim reading after it points at a dead camera.
     local live = Workspace.CurrentCamera
     if live and live ~= Camera then
         Camera = live
@@ -3779,140 +3770,295 @@ local function aimRequire(instance)
     return nil
 end
 
--- The entity query takes (state, state, state, origin, direction, distance, ...). Anything whose
--- origin is not a vector is not the shot, so a renamed or reshaped call is left alone rather than
--- corrupted.
-local function aimInstallEntityBend()
-    local gameplay = aimRival.gameplay
-    local original = gameplay and gameplay.GetEntitiesFromRaycast
-    if type(original) ~= "function" or gameplay.__fluxSilent then
-        return
+-- ───────────────────────── target choice ─────────────────────────
+local aimParts = { "Head", "HumanoidRootPart", "UpperTorso", "LowerTorso" }
+
+local function aimPartFor(character, name)
+    if name == "Random" then
+        return character:FindFirstChild(aimParts[math.random(1, #aimParts)])
+            or character:FindFirstChild("HumanoidRootPart")
     end
-    gameplay.__fluxSilent = true
-    gameplay.GetEntitiesFromRaycast = function(a1, a2, a3, origin, direction, distance, ...)
-        local bent = aimState.silentPos
-        if bent ~= nil and typeof(origin) == "Vector3" then
-            local to = bent - origin
-            local reach = to.Magnitude
-            if reach > 0.001 then
-                direction = to / reach
-                if type(distance) == "number" and reach > distance then
-                    distance = reach + 5
-                end
-            end
-        end
-        return original(a1, a2, a3, origin, direction, distance, ...)
-    end
+    return character:FindFirstChild(name) or character:FindFirstChild("HumanoidRootPart")
 end
 
--- The game's other shot path. Utility.Raycast carries (…, ray, mode) and a mode of 999 is the
--- caller saying it has no aim point yet; the head of the nearest on-screen body takes its place.
--- The module is wrapped once and the flags decide each call, so re-arming never stacks wrappers.
-local AIM_SENTINEL = 999
-
--- Bodies the game exposes for a shot: the players' own characters, plus the per-target copies the
--- game keeps under workspace.HurtEffect (every child there except its Highlights is a body).
-local function aimRayPick()
+-- Rivals keeps a body in two places: the player's character and, while a match runs, a HitboxBody
+-- copy under the character. The closest-part scan walks every BasePart of the model, which is what
+-- makes the lock land on the exposed arm or head instead of a torso behind cover.
+local function aimClosestPart(character, follow)
     local cam = aimCamera()
-    local ok, pick = pcall(function()
-        local center = cam.ViewportSize / 2
-        local best, bestDist = nil, math.huge
-        local me = LocalPlayer.Character
-
-        local function consider(model)
-            if not model or model == me or not model.Parent then
-                return
-            end
-            local hum = model:FindFirstChildOfClass("Humanoid")
-            local root = model:FindFirstChild("HumanoidRootPart")
-            if not hum or hum.Health <= 0 or not root then
-                return
-            end
-            local screen, onScreen = cam:WorldToViewportPoint(root.Position)
-            if not onScreen then
-                return
-            end
-            local dist = (Vector2.new(screen.X, screen.Y) - center).Magnitude
-            if dist < bestDist then
-                bestDist = dist
-                best = model
-            end
-        end
-
-        for _, pl in ipairs(Players:GetPlayers()) do
-            if pl ~= LocalPlayer then
-                consider(pl.Character)
-            end
-        end
-        local hurt = Workspace:FindFirstChild("HurtEffect")
-        if hurt then
-            for _, child in ipairs(hurt:GetChildren()) do
-                if child.ClassName ~= "Highlight" then
-                    consider(child)
+    if not cam then
+        return nil
+    end
+    local best, bestDist = nil, math.huge
+    for _, part in ipairs(character:GetChildren()) do
+        if part:IsA("BasePart") then
+            local screen, onScreen = cam:WorldToViewportPoint(part.Position)
+            if onScreen then
+                local dist = (follow - Vector2.new(screen.X, screen.Y)).Magnitude
+                if dist < bestDist then
+                    bestDist = dist
+                    best = part
                 end
             end
         end
-        return best and silent_closest_hitbox(best) or nil
-    end)
-    if not ok then
-        return nil
     end
-    if pick == nil then
-        return nil
-    end
-    -- The wrapper hands the caller a point, which is what the ray takes; the part is only how the
-    -- hitbox setting is read.
-    return pick.Position
+    return best
 end
 
-local function aimInstallUtilityBend()
-    local utility = aimRival.utility
-    local original = utility and utility.Raycast
-    if type(original) ~= "function" or utility.__fluxRay then
-        return
+local aimRay = RaycastParams.new()
+aimRay.FilterType = Enum.RaycastFilterType.Exclude
+
+-- The three checks are Elisium's. A katana mid-deflect bounces the shot, a riot shield carries a
+-- viewmodel of its own, and the wall check is the camera ray the game would take anyway.
+local function aimPasses(player, checks, part)
+    checks = checks or {}
+    local character = player.Character
+    if checks.Katana and character and manip_is_deflecting(character) then
+        return false
     end
-    utility.__fluxRay = true
-    utility.Raycast = function(...)
-        local count = select("#", ...)
-        if count >= 4 and select(4, ...) == AIM_SENTINEL and flags.silent_aim_enabled == true
-            and math.random(1, 100) <= (flags.hit_chance or 100) then
-            local point = aimRayPick()
-            if point ~= nil then
-                local args = table.pack(...)
-                args[3] = point
-                -- The tracer and the impact maths follow the same point, so the drawn shot matches
-                -- the one that lands. It is rewritten on the next Heartbeat like any other aim.
-                aimState.silentPos = point
-                return original(table.unpack(args, 1, count))
+    if checks.Shield then
+        local viewModels = Workspace:FindFirstChild("ViewModels")
+        if viewModels and viewModels:FindFirstChild(player.Name .. " - Riot Shield - Riot Shield") then
+            return false
+        end
+    end
+    if checks.Wall then
+        local cam = aimCamera()
+        if not cam or not part or not part.Parent then
+            return false
+        end
+        local origin = cam.CFrame.Position
+        local delta = part.Position - origin
+        if delta.Magnitude <= 0.0001 then
+            return true
+        end
+        local ignore = {}
+        local me = LocalPlayer.Character
+        if me then
+            table.insert(ignore, me)
+        end
+        table.insert(ignore, part.Parent)
+        aimRay.FilterDescendantsInstances = ignore
+        local hit = Workspace:Raycast(origin, delta, aimRay)
+        if hit and hit.Instance and not hit.Instance:IsDescendantOf(part.Parent) then
+            return false
+        end
+    end
+    return true
+end
+
+-- Elisium's environment and team gates. A player in another environment or on the same team is
+-- not a candidate, and a side with no attribute is treated as hostile.
+local function aimHostile(player)
+    local env = LocalPlayer:GetAttribute("EnvironmentID")
+    local otherEnv = player:GetAttribute("EnvironmentID")
+    if env and otherEnv and otherEnv ~= env then
+        return false
+    end
+    local team = LocalPlayer:GetAttribute("TeamID")
+    if team and player:GetAttribute("TeamID") == team then
+        return false
+    end
+    return true
+end
+
+local function aimGetClosest(cfg, follow)
+    local cam = aimCamera()
+    if not cam then
+        return nil, nil
+    end
+    follow = follow or (cam.ViewportSize * 0.5)
+    local radius = (cfg.Fov and cfg.Fov.Radius) or 180
+    local bestPart, bestScreen, bestDist = nil, nil, math.huge
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local character = player.Character
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            if character and root and humanoid and humanoid.Health > 0 and aimHostile(player) then
+                local part = cfg.ClosestPart and aimClosestPart(character, follow)
+                    or aimPartFor(character, cfg.Part)
+                if part and aimPasses(player, cfg.Checks, part) then
+                    local screen, onScreen = cam:WorldToViewportPoint(part.Position)
+                    if onScreen then
+                        local point = Vector2.new(screen.X, screen.Y)
+                        local dist = (follow - point).Magnitude
+                        if dist < bestDist and dist <= radius then
+                            bestDist = dist
+                            bestPart = part
+                            bestScreen = point
+                        end
+                    end
+                end
             end
         end
-        return original(...)
     end
+
+    return bestPart, bestScreen
+end
+
+-- The muzzle point the game draws from. Follow-gunpoint aims use it instead of the screen centre,
+-- which is the difference between a shot that lands and one that starts a metre left.
+local function aimMuzzle()
+    local cam = aimCamera()
+    if not cam then
+        return Vector2.zero
+    end
+    local fallback = cam.ViewportSize * 0.5
+    local controller = aimRival.fighter
+    local fighter = controller and controller.LocalFighter
+    local item = fighter and fighter.EquippedItem
+    local viewModel = item and item.ViewModel
+    local model = viewModel and viewModel.ItemModel
+    if not model then
+        return fallback
+    end
+    for _, attachment in ipairs(model:QueryDescendants("Attachment")) do
+        if attachment.Name == "_muzzle" then
+            local x, y = cam:WorldToViewportPoint(attachment.WorldPosition)
+            return Vector2.new(x, y)
+        end
+    end
+    return fallback
+end
+
+-- ───────────────────────── configs ─────────────────────────
+local function aimAimbotConfig()
+    return {
+        Part = flags.aimbot_part or "Head",
+        ClosestPart = flags.aimbot_closest_part == true,
+        FollowGunpoint = flags.aimbot_follow_gunpoint == true,
+        Checks = {
+            Shield = flags.aimbot_check_shield == true,
+            Katana = flags.aimbot_check_katana == true,
+            Wall = flags.aimbot_check_wall == true,
+        },
+        Fov = { Radius = flags.aimbot_radius_smoothed or 180 },
+    }
+end
+
+local function aimSilentConfig()
+    return {
+        Enabled = flags.silent_aim_enabled == true,
+        HitChance = flags.hit_chance or 100,
+        Part = flags.silent_part or "Head",
+        ClosestPart = flags.silent_closest_part == true,
+        FollowGunpoint = flags.silent_follow_gunpoint == true,
+        Checks = {
+            Shield = flags.silent_check_shield == true,
+            Katana = flags.silent_check_katana == true,
+            Wall = flags.silent_check_wall == true,
+        },
+        Fov = { Radius = flags.fov_radius_smoothed or 300 },
+    }
+end
+
+-- ───────────────────────── rival hooks ─────────────────────────
+-- Gun.StartShooting builds the shot the client replicates. The wrapper lets the game build it,
+-- then rewrites the payload it returned: the game's own ammo, cooldown and recoil stay intact,
+-- only the aim point changes.
+local function aimInstallSilent()
+    local gun = aimRival.gun
+    local utility = aimRival.utility
+    local original = gun and gun.StartShooting
+    if type(original) ~= "function" or type(hookfunction) ~= "function" or not utility then
+        return
+    end
+    if aimHooks.shot then
+        return
+    end
+    aimHooks.shot = original
+
+    local hooked
+    hooked = hookfunction(original, function(self, ...)
+        local pack = table.pack(hooked(self, ...))
+        if pack[2] == "StartShooting" and type(pack[3]) == "table"
+            and type(self) == "table" and self.ClientFighter and self.ClientFighter.IsLocalPlayer then
+            pcall(function()
+                local cfg = aimSilentConfig()
+                if not cfg.Enabled or math.random(1, 100) > cfg.HitChance then
+                    return
+                end
+                local cam = aimCamera()
+                if not cam then
+                    return
+                end
+                local follow = cfg.FollowGunpoint and aimMuzzle() or (cam.ViewportSize * 0.5)
+                local part = aimGetClosest(cfg, follow)
+                if not part then
+                    return
+                end
+                local origin = cam.CFrame.Position
+                if (part.Position - origin).Magnitude <= 0.0001 then
+                    return
+                end
+                local data = pack[3]
+                local aimCF = utility:EncodeCFrame(CFrame.lookAt(origin, part.Position))
+                data[utf8.char(0)] = aimCF
+                data[utf8.char(1)] = aimCF
+                data[utf8.char(2)] = part
+                data[utf8.char(3)] = utility:EncodeCFrame(CFrame.new(0, 0.6, 0))
+            end)
+        end
+        return table.unpack(pack, 1, pack.n)
+    end)
+end
+
+-- Elisium's no-spread switch: the game asks the gun whether it is fully aiming before it applies
+-- spread, and a true answer removes it without touching the weapon stats.
+local function aimInstallNoSpread()
+    local gun = aimRival.gun
+    local original = gun and gun.IsFullyAiming
+    if type(original) ~= "function" or type(hookfunction) ~= "function" or aimHooks.scope then
+        return
+    end
+    aimHooks.scope = original
+
+    local hooked
+    hooked = hookfunction(original, function(...)
+        if flags.silent_no_spread == true then
+            return true
+        end
+        return hooked(...)
+    end)
 end
 
 local function aimResolveRival()
+    if aimRival.status == "working" then
+        return
+    end
+    if aimRival.status == "ready" and aimRival.gun and aimRival.utility and aimRival.fighter then
+        return
+    end
     local now = os.clock()
-    if aimRival.status == "ready" or aimRival.status == "working" or now < aimRival.retryAt then
+    if now < aimRival.retryAt then
         return
     end
     aimRival.status = "working"
     task.spawn(function()
         pcall(function()
-            local mods = game:GetService("ReplicatedStorage"):FindFirstChild("Modules")
-            if mods then
-                aimRival.gameplay = aimRequire(mods:FindFirstChild("GameplayUtility"))
-                aimRival.utility = aimRequire(mods:FindFirstChild("Utility"))
+            local modules = game:GetService("ReplicatedStorage"):FindFirstChild("Modules")
+            if modules then
+                aimRival.gameplay = aimRequire(modules:FindFirstChild("GameplayUtility"))
+                aimRival.utility = aimRequire(modules:FindFirstChild("Utility"))
             end
             local scripts = LocalPlayer:FindFirstChild("PlayerScripts")
             local controllers = scripts and scripts:FindFirstChild("Controllers")
             if controllers then
                 aimRival.fighter = aimRequire(controllers:FindFirstChild("FighterController"))
+                aimRival.camera = aimRequire(controllers:FindFirstChild("CameraController"))
+            end
+            local itemTypes = scripts and scripts:FindFirstChild("Modules")
+            itemTypes = itemTypes and itemTypes:FindFirstChild("ItemTypes")
+            if itemTypes then
+                aimRival.gun = aimRequire(itemTypes:FindFirstChild("Gun"))
             end
         end)
-        if aimRival.gameplay or aimRival.fighter or aimRival.utility then
+        if aimRival.gun and aimRival.utility and aimRival.fighter then
             aimRival.status = "ready"
-            aimInstallEntityBend()
-            aimInstallUtilityBend()
+            pcall(aimInstallSilent)
+            pcall(aimInstallNoSpread)
         else
             -- Not in a match yet: the modules arrive with the game, so ask again shortly.
             aimRival.status = "idle"
@@ -3921,333 +4067,82 @@ local function aimResolveRival()
     end)
 end
 
--- ───────────────────────── shot packets ─────────────────────────
--- Rivals renames its gun remotes between updates, so a name list goes stale and the feature
--- reads as dead. A shot is recognised by its shape instead: a Direction vector is what walks the
--- ray, and the known names are no longer needed to trust the payload.
+-- ───────────────────────── aimbot ─────────────────────────
+local aimLock = { parent = nil, at = 0 }
 
-local function flattenSpread(payload)
-    local spread = payload.Spread
-    if typeof(spread) == "Vector3" then
-        payload.Spread = Vector3.zero
-    elseif type(spread) == "number" then
-        payload.Spread = 0
-    end
-    if type(payload.SpreadAngle) == "number" then
-        payload.SpreadAngle = 0
-    end
+local function aimIsScoped()
+    local ok, aiming = pcall(function()
+        local controller = aimRival.fighter
+        local fighter = controller and controller.LocalFighter
+        local item = fighter and fighter.EquippedItem
+        return item ~= nil and item:Get("IsAiming") == true
+    end)
+    return ok and aiming == true
 end
 
--- True when the payload was a shot and got pointed at the target, so the walk can stop.
-local function bendShot(payload, origin, bent, noSpread)
-    if type(payload) ~= "table" then
-        return false
-    end
-    if noSpread then
-        flattenSpread(payload)
-        local effect = payload._ProjectileEffect
-        if type(effect) == "table" then
-            flattenSpread(effect)
-        end
-    end
-    local key, dir = "Direction", payload.Direction
-    if dir == nil then
-        key, dir = "direction", payload.direction
-    end
-    if bent == nil or not (typeof(dir) == "Vector3") then
-        return false
-    end
-    -- The length is the weapon's own range; only the heading belongs to the aim.
-    payload[key] = (bent - origin).Unit * dir.Magnitude
-    if payload.Origin ~= nil then
-        payload.Origin = origin
-    elseif payload.origin ~= nil then
-        payload.origin = origin
-    end
-    return true
-end
-
--- The walk lives apart from the caller because a nested function cannot read the enclosing
--- varargs, and `...` here is the whole point: the arguments are handed over on the call stack.
-local function aimBendWalk(count, origin, bent, noSpread, ...)
-    for index = 1, count do
-        if bendShot((select(index, ...)), origin, bent, noSpread) then
-            return
-        end
-    end
-end
-
--- Rivals puts the shot payload a few arguments into a remote call, and this runs inside every
--- FireServer the game makes. The arguments are walked with `select` rather than copied into a table
--- first: an argument table per call is an allocation on every remote the game raises, shots or not,
--- and `select("#", ...)` counts the nil holes that a `#` on a copied table would stop at.
-local function aimPacketHit(...)
-    local bent = aimState.silentPos
-    local noSpread = flags.silent_no_spread == true
-    if bent == nil and not noSpread then
+local function aimbotTick()
+    if fluxState.Destroyed or flags.aimbot_enabled ~= true or flags.aimbot_active ~= true then
+        aimLock.parent = nil
         return
     end
-
-    local origin = aimCamera().CFrame.Position
-    if fakePos.Enabled and fakePos.VirtualCF then
-        origin = fakePos.VirtualCF.Position
-    end
-
-    pcall(aimBendWalk, select("#", ...), origin, bent, noSpread, ...)
-end
-
--- ───────────────────────── target choice ─────────────────────────
-local aimProbe = RaycastParams.new()
-aimProbe.FilterType = Enum.RaycastFilterType.Exclude
-
--- A re-execution between respawns has no character yet, and the property refuses a list with a
--- hole in it - so the filter is rebuilt from whatever exists and never assigned bare.
-local function aimFilterFor(char)
-    local ignore = {}
-    if char then
-        table.insert(ignore, char)
-    end
-    if Camera then
-        table.insert(ignore, Camera)
-    end
-    pcall(function()
-        aimProbe.FilterDescendantsInstances = ignore
-    end)
-end
-
-aimFilterFor(LocalPlayer.Character)
-LocalPlayer.CharacterAdded:Connect(aimFilterFor)
-
-local function aimProbeClear(root)
-    local parent = root.Parent
-    if not parent then return true end
-    local from = aimCamera().CFrame.Position
-    local delta = root.Position - from
-    if delta.Magnitude < 0.5 then return true end
-    local hit = Workspace:Raycast(from, delta, aimProbe)
-    if not hit or not hit.Instance then return true end
-    if hit.Instance:IsDescendantOf(parent) then return true end
-    local me = LocalPlayer.Character
-    return me ~= nil and hit.Instance:IsDescendantOf(me)
-end
-
--- A probe that cannot answer (a part destroyed mid-frame) reads as a clear shot: a wrong
--- "blocked" looks exactly like a feature that does nothing.
-local function aimIsVisible(root)
-    local ok, clear = pcall(aimProbeClear, root)
-    if not ok then return true end
-    return clear == true
-end
-
--- A player behind the camera projects to a screen point right beside the crosshair, which is how
--- an aim ends up firing backwards and the shot goes nowhere.
-local function aimOnScreen(root)
-    local ok, visible = pcall(function()
-        local _, onScreen = aimCamera():WorldToViewportPoint(root.Position)
-        return onScreen
-    end)
-    return (not ok) or visible ~= false
-end
-
--- A shot takes time to fly and the camera has to travel to catch up with a running target, so
--- aiming where they are is already a miss. The slider decides how much of that gap is paid for.
-local function aimLeadPoint(target)
-    local dest = target.HitPart.Position
-    local percent = flags.aimbot_lead or 0
-    if percent <= 0 then
-        return dest
-    end
-    local root = target.RootPart
-    local vel = root.AssemblyLinearVelocity
-    if vel == nil then
-        vel = root.Velocity
-    end
-    if vel == nil then
-        return dest
-    end
-    return dest + vel * (percent / 100 * 0.35)
-end
-
--- The scan ranks the whole roster by the priority setting, so two players standing together make
--- it swap every few frames and the aim reads as undecided. The locked player is re-read on their
--- own and keeps the aim while they are alive, on screen and inside the reach already agreed to.
-local function aimHeldRecord(pl, reach)
-    local char = pl and pl.Character
-    if not char then return nil end
-    local root = char:FindFirstChild("HumanoidRootPart")
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    if not root or not hum or hum.Health <= 0 then return nil end
-    local cam = aimCamera()
-    local scr, onScreen = cam:WorldToViewportPoint(root.Position)
-    if not onScreen then return nil end
-    local center = cam.ViewportSize / 2
-    local dist = (Vector2.new(scr.X, scr.Y) - center).Magnitude
-    if dist > reach then return nil end
-    local hit = silent_closest_hitbox(char)
-    if not hit then return nil end
-    return {
-        Player = pl,
-        Character = char,
-        RootPart = root,
-        HitPart = hit,
-        FOVDistance = dist,
-    }
-end
-
--- Walking the roster is the most expensive thing the hub does in a frame, and two callers want its
--- answer: the visuals on Heartbeat and the aim on RenderStepped. Whichever is switched on owns that
--- frame's scan, so an armed aimbot never pays for the walk twice.
-local function aimWantsScan()
-    return flags.silent_aim_enabled == true
-        or (flags.aimbot_enabled == true and flags.aimbot_active == true)
-        or flags.ragebot_enabled == true
-end
-
--- The latch covers the walk whichever caller runs it: scanning the roster shoots its own shield
--- probes, and a probe answered from the last silent-aim target reports cover for the wrong ray.
-local aimScanAt = 0
-local function aimScan()
-    if aimWantsScan() then
-        return fluxState.CurrentTarget
-    end
-    -- With no aim feature armed the only reader is the target panel and its overlays, and a 30 Hz
-    -- refresh is past the point where a label change is visible. Re-running the walk per frame for
-    -- that is a third of the cost the aim itself pays.
-    local now = os.clock()
-    if now < aimScanAt then
-        return fluxState.CurrentTarget
-    end
-    aimScanAt = now + (1 / 30)
-    aimState.scanning = true
-    local ok, target = pcall(get_target)
-    aimState.scanning = false
-    return ok and target or nil
-end
-
--- One roster walk and one camera turn per Heartbeat. The walk and the turn are the only aim work
--- in a frame: the scan hands back the body, and the camera is lerped straight at its hit part.
--- Rivals rewrites Camera.CFrame every render from its own controller, so Heartbeat - which runs
--- before that rewrite - is the window where a written frame survives long enough to be seen and
--- sampled by the shot. Nothing else in the loop is asked to run per frame.
-local function aimTick(dt)
-    local wantSilent = flags.silent_aim_enabled == true
-    local wantAim = flags.aimbot_enabled == true and flags.aimbot_active == true
-    -- The rage bot reads the same record and picks off-screen bodies, so its scan is the same walk.
-    local wantRage = flags.ragebot_enabled == true
-    if not wantSilent and not wantAim and not wantRage then
-        aimState.silentPos = nil
-        aimState.lock = nil
-        aimState.cameraWrite = nil
-        return
-    end
-
     aimResolveRival()
-
-    -- Each feature keeps its own reach; the scan runs to whichever of them looks furthest.
-    local silentReach = flags.silent_aim_anywhere and math.huge or (flags.fov_radius_smoothed or 300)
-    local aimReach = flags.aimbot_radius_smoothed or 180
-    local reach = wantSilent and silentReach or aimReach
-    if wantSilent and wantAim and aimReach > reach then
-        reach = aimReach
-    end
-
-    aimState.scanning = true
-    local target = get_target(true)
-    if target and not aimOnScreen(target.RootPart) then
-        target = nil
-    end
-    if not target or target.Player ~= aimState.lock then
-        local held = aimHeldRecord(aimState.lock, reach)
-        if held then
-            target = held
-        end
-    end
-    aimState.lock = target and target.Player or nil
-
-    local placed, turnOn = nil, nil
-    if target and target.HitPart and target.RootPart then
-        -- The scan widens its circle to whichever feature reaches further; each one then keeps
-        -- its own radius, so a wide aimbot circle cannot drag silent aim out to the same range.
-        local distance = target.FOVDistance or 0
-        local clear = not (flags.aim_visible_only and not aimIsVisible(target.RootPart))
-        if clear then
-            local lead = aimLeadPoint(target)
-            if wantSilent and distance <= silentReach
-                and math.random(1, 100) <= (flags.hit_chance or 100) then
-                placed = lead
-            end
-            if wantAim and distance <= aimReach then
-                turnOn = lead
-            end
-        end
-    end
-
-    aimState.scanning = false
-    aimState.silentPos = placed
-    aimState.cameraWrite = nil
-
-    if not turnOn then
-        return
-    end
-
     local cam = aimCamera()
-    local from = cam.CFrame
-    local pos = from.Position
-    local toward = turnOn - pos
-    if toward.Magnitude < 0.001 then
+    if not cam then
         return
     end
-    toward = toward / toward.Magnitude
-    local fwd = from.LookVector
-    if fwd:Dot(toward) >= aimDeadzone then
+
+    local scope = flags.aimbot_on_scope or "Off"
+    local scoped = aimIsScoped()
+    if (scope == "Enable on scope" and not scoped) or (scope == "Disable on scope" and scoped) then
+        aimLock.parent = nil
         return
     end
-    -- The slider is the share of the remaining angle closed in a 60fps frame, so it is re-based on
-    -- dt and a high-refresh display turns the same distance per second instead of stepping faster.
-    -- The last fraction of a degree is snapped: a lerp never arrives exactly, and a camera left
-    -- a hair off target is the shot the game resolves as a miss.
-    local smooth = math.clamp((flags.aimbot_snap_speed or 60) / 100, 0.01, 1)
-    local alpha = 1 - (1 - smooth) ^ (dt * 60)
-    local blended = fwd:Lerp(toward, alpha)
-    if blended.Magnitude < 0.001 or alpha >= 0.98 then
-        blended = toward
+
+    local cfg = aimAimbotConfig()
+    local follow = cfg.FollowGunpoint and aimMuzzle() or (cam.ViewportSize * 0.5)
+    local part, screen = aimGetClosest(cfg, follow)
+    if not part or not screen then
+        aimLock.parent = nil
+        return
+    end
+
+    local parent = part.Parent
+    if aimLock.parent ~= parent then
+        aimLock.parent = parent
+        aimLock.at = tick()
+    end
+    if tick() - aimLock.at < (flags.aimbot_reaction or 0) then
+        return
+    end
+
+    -- Smoothness is the share of the way from the crosshair to the target taken in one frame;
+    -- 1 snaps, the low end is a visible glide.
+    local smooth = math.clamp(flags.aimbot_smoothness or 0.1, 0.01, 1)
+    local center = cam.ViewportSize * 0.5
+    local point = center:Lerp(screen, smooth)
+    local ray = cam:ViewportPointToRay(point.X, point.Y)
+    local origin = cam.CFrame.Position
+    local look = CFrame.new(origin, origin + ray.Direction)
+
+    local controller = aimRival.camera
+    if controller and type(controller.MimicRotation) == "function" then
+        pcall(controller.MimicRotation, controller, look)
     else
-        blended = blended.Unit
+        pcall(function()
+            cam.CFrame = look
+        end)
     end
-    local look = CFrame.lookAt(pos, pos + blended)
-    -- Written now for the shot sampling done this frame, and again from the render step after the
-    -- game's own camera pass, so what is drawn is the turn.
-    aimState.cameraWrite = look
-    pcall(function()
-        cam.CFrame = look
-    end)
 end
 
--- Rivals' camera controller runs on the render step, so a turn written on Heartbeat is replaced
--- before anything is drawn. This pass runs after it (priority 201) and writes the pending turn for
--- that frame. With no turn pending it does nothing, so mouse look is untouched.
-pcall(function()
-    RunService:BindToRenderStep("FluxAimCamera", 201, function()
-        local look = aimState.cameraWrite
-        if look == nil then
-            return
-        end
-        pcall(function()
-            aimCamera().CFrame = look
-        end)
-    end)
-end)
-
--- ───────────────────────── trigger bot and rage bot ─────────────────────────
--- Both press the game's own trigger instead of rebuilding a shot packet.
+-- ───────────────────────── trigger bot ─────────────────────────
+-- The trigger presses the game's own trigger instead of rebuilding a shot packet.
 -- FighterController's LocalFighter:Input("StartShooting") is the call a mouse click makes, so the
 -- recoil, the ammo, the cooldown and the replicated payload all stay the game's business - and a
 -- silent aim that happens to be switched on bends this shot like any other one.
 local combat = {
-    hot = false,      -- the body the crosshair is already committed to
-    probeAt = 0,      -- when the next look is allowed
-    looking = false,  -- a fighter lookup is already in flight
+    hotAt = 0,        -- when the current body may be shot
     retryAt = 0,
+    looking = false,
 }
 
 -- The controller arrives with the match, which can be long after the module pass above settled on
@@ -4287,7 +4182,7 @@ end
 
 -- Rivals keeps the squad on a player attribute rather than in a Teams folder, which is why the ESP
 -- teammate filter (it reads pl.Team) cannot see it here. A side with no attribute is not a teammate.
-local function combatHostile(pl, check)
+local function combatHostile(player, check)
     if check ~= true then
         return true
     end
@@ -4295,7 +4190,7 @@ local function combatHostile(pl, check)
     if mine == nil then
         return true
     end
-    return pl:GetAttribute("TeamID") ~= mine
+    return player:GetAttribute("TeamID") ~= mine
 end
 
 -- The fighter belongs to the game and runs at the server's identity, so the call is made from a
@@ -4319,66 +4214,194 @@ local function combatPress(fighter)
     return ok and fired ~= false
 end
 
--- What the crosshair is on right now, with the hub's own silent-aim bend held off the ray the same
--- way the target scan holds it off its shield probes: a trigger that fired at whatever the aim was
--- already pointed at would be the aim feature wearing a different name.
-local function combatUnderCrosshair(range)
-    local origin = aimCamera().CFrame.Position
-    local direction = aimCamera().CFrame.LookVector * range
-    local character = LocalPlayer.Character
-    local ignore = character and { character } or {}
-    aimState.scanning = true
-    local ok, part = pcall(function()
-        return Workspace:FindPartOnRayWithIgnoreList(Ray.new(origin, direction), ignore)
+local function combatAiming(fighter)
+    local item = fighter and fighter.EquippedItem
+    if not item then
+        return false
+    end
+    local ok, aiming = pcall(function()
+        return item:Get("IsAiming") == true
     end)
-    aimState.scanning = false
-    if not ok or part == nil then
-        return nil
-    end
-    local model = part.Parent
-    local owner = model and Players:GetPlayerFromCharacter(model) or nil
-    if not owner or owner == LocalPlayer then
-        return nil
-    end
-    local hum = model:FindFirstChildOfClass("Humanoid")
-    if not hum or hum.Health <= 0 then
-        return nil
-    end
-    return owner
+    return ok and aiming == true
 end
 
 local function combatTrigger()
     if flags.triggerbot_enabled ~= true then
-        combat.hot = false
+        combat.hotAt = 0
         return
     end
     aimResolveRival()
-    local now = os.clock()
-    if now < combat.probeAt then
-        return
-    end
-    combat.probeAt = now + 0.05
-
-    local enemy = combatUnderCrosshair(flags.triggerbot_range or 500)
-    if not enemy or not combatHostile(enemy, flags.triggerbot_team_check) then
-        combat.hot = false
-        return
-    end
-
-    if not combat.hot then
-        -- The first frame on a new body is the reaction pause; shooting instantly on lock is what
-        -- reads as a bot to anyone watching the kill feed.
-        combat.hot = true
-        combat.probeAt = now + (flags.triggerbot_reaction or 0.05)
-        return
-    end
-
     local fighter = combatFighter()
     if not fighter then
+        combat.hotAt = 0
         return
     end
-    combat.probeAt = now + (flags.triggerbot_delay or 0.1)
+    if type(fighter.IsActive) == "function" then
+        local ok, active = pcall(fighter.IsActive, fighter)
+        if ok and not active then
+            combat.hotAt = 0
+            return
+        end
+    end
+
+    local item = fighter.EquippedItem
+    if flags.triggerbot_sniper_scoped == true then
+        if not item then
+            combat.hotAt = 0
+            return
+        end
+        if item.Name == "Sniper" then
+            local aimed = false
+            if type(item.IsFullyAiming) == "function" then
+                local ok, result = pcall(item.IsFullyAiming, item)
+                aimed = ok and result == true
+            end
+            if not aimed then
+                combat.hotAt = 0
+                return
+            end
+        end
+    end
+    if flags.triggerbot_disable_on_scope == true and combatAiming(fighter) then
+        combat.hotAt = 0
+        return
+    end
+
+    local cam = aimCamera()
+    if not cam then
+        return
+    end
+    local character = LocalPlayer.Character
+    local ignore = character and { character } or {}
+    local okRay, part = pcall(function()
+        return Workspace:FindPartOnRayWithIgnoreList(
+            Ray.new(cam.CFrame.Position, cam.CFrame.LookVector * 2500), ignore)
+    end)
+    if not okRay or not part or not part.Parent then
+        combat.hotAt = 0
+        return
+    end
+
+    local model = part.Parent
+    local humanoid = model:FindFirstChildOfClass("Humanoid")
+    local player = Players:GetPlayerFromCharacter(model)
+    if not player or player == LocalPlayer or not humanoid or humanoid.Health <= 0 then
+        combat.hotAt = 0
+        return
+    end
+
+    if flags.triggerbot_whitelist ~= false then
+        if part.Name ~= "HitboxBody" and part.Name ~= "HitboxHead" then
+            combat.hotAt = 0
+            return
+        end
+    end
+
+    if not combatHostile(player, flags.triggerbot_team_check) then
+        combat.hotAt = 0
+        return
+    end
+
+    local checks = {
+        Shield = flags.triggerbot_check_shield == true,
+        Katana = flags.triggerbot_check_katana == true,
+        Wall = flags.triggerbot_check_wall == true,
+    }
+    if not aimPasses(player, checks, part) then
+        combat.hotAt = 0
+        return
+    end
+
+    -- The first frame on a new body is the reaction pause; shooting instantly on lock is what
+    -- reads as a bot to anyone watching the kill feed.
+    local now = tick()
+    if combat.hotAt == 0 then
+        combat.hotAt = now + (flags.triggerbot_reaction or 0.05)
+    end
+    if now < combat.hotAt then
+        return
+    end
     combatPress(fighter)
+    combat.hotAt = now + (flags.triggerbot_delay or 0.1)
+end
+
+-- ───────────────────────── target scan for the panel ─────────────────────────
+-- Walking the roster is the most expensive thing the hub does in a frame, and two callers want its
+-- answer: the visuals on Heartbeat and the aim features. Whichever is switched on owns that
+-- frame's scan; with no aim feature armed the panel refresh drops to 30 Hz.
+local function aimWantsScan()
+    return flags.silent_aim_enabled == true
+        or (flags.aimbot_enabled == true and flags.aimbot_active == true)
+        or flags.ragebot_enabled == true
+end
+
+local aimScanAt = 0
+local function aimScan()
+    if aimWantsScan() then
+        return fluxState.CurrentTarget
+    end
+    local now = os.clock()
+    if now < aimScanAt then
+        return fluxState.CurrentTarget
+    end
+    aimScanAt = now + (1 / 30)
+    local ok, target = pcall(get_target)
+    return ok and target or nil
+end
+
+-- ───────────────────────── frame hook ─────────────────────────
+-- PreRender is the frame after the game's own camera controller has run and before the renderer
+-- samples the camera. MimicRotation writes the turn there, which is why the aimbot does not fight
+-- the controller for the camera every frame.
+do
+    local pre = RunService.PreRender
+    if pre then
+        aimPreConn = pre:Connect(function()
+            if fluxState.Destroyed then
+                return
+            end
+            aimbotTick()
+            combatTrigger()
+        end)
+    else
+        RunService:BindToRenderStep("FluxElisiumAim", 201, function()
+            if fluxState.Destroyed then
+                return
+            end
+            aimbotTick()
+            combatTrigger()
+        end)
+    end
+end
+
+local function aimShutdown()
+    if aimRival.gun and aimHooks.shot then
+        if type(restorefunction) == "function" then
+            pcall(restorefunction, aimHooks.shot)
+        end
+        pcall(function()
+            aimRival.gun.StartShooting = aimHooks.shot
+        end)
+    end
+    if aimRival.gun and aimHooks.scope then
+        if type(restorefunction) == "function" then
+            pcall(restorefunction, aimHooks.scope)
+        end
+        pcall(function()
+            aimRival.gun.IsFullyAiming = aimHooks.scope
+        end)
+    end
+    aimHooks.shot = nil
+    aimHooks.scope = nil
+    if aimPreConn then
+        pcall(function()
+            aimPreConn:Disconnect()
+        end)
+        aimPreConn = nil
+    end
+    pcall(function()
+        RunService:UnbindFromRenderStep("FluxElisiumAim")
+    end)
 end
 
 -- ───────────────────────── rage bot ─────────────────────────
@@ -4643,61 +4666,14 @@ pcall(function()
 end)
 
 local function combatFrame()
-    combatTrigger()
     combatRage()
 end
-local oldNamecall
-oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-    local method = getnamecallmethod()
-    -- Every Instance call in the game walks through here, so nothing below runs for a method this
-    -- hook does not act on, and the paths that do run read their arguments without copying them.
-    if method == "FireServer" then
-        if flags.silent_aim_enabled or flags.silent_no_spread then
-            aimPacketHit(...)
-        end
-    elseif flags.silent_aim_enabled and self == Workspace and aimState.silentPos
-        and not aimState.scanning and not fluxCaller() then
-        -- The client rays are the tracer and the impact maths; they follow the same bent point so
-        -- what is drawn matches what lands.
-        local bent = aimState.silentPos
-        local args = table.pack(...)
-        if method == "Raycast" then
-            -- Only Workspace:Raycast here - the legacy FindPartOnRay forms carry a Ray in slot one
-            -- and rewriting that slot as a vector corrupts the caller instead of the aim.
-            local origin = args[1]
-            local direction = args[2]
-
-            if fakePos.Enabled and fakePos.VirtualCF then
-                origin = fakePos.VirtualCF.Position
-                args[1] = origin
-            end
-            if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
-                args[2] = (bent - origin).Unit * direction.Magnitude
-                if fakePos.Enabled and fakePos.AutoHandoff then
-                    fakePos.HandoffTicks = 2
-                end
-                return oldNamecall(self, table.unpack(args, 1, args.n))
-            end
-        elseif method == "FindPartOnRay" or method == "FindPartOnRayWithIgnoreList"
-            or method == "FindPartOnRayWithIgnoreMap" or method == "FindPartOnRayWithHostList" then
-            local ray = args[1]
-            local origin, span = ray and ray.Origin, ray and ray.Direction
-            if origin and span then
-                args[1] = Ray.new(origin, (bent - origin).Unit * span.Magnitude)
-                return oldNamecall(self, table.unpack(args, 1, args.n))
-            end
-        end
-    end
-
-    return oldNamecall(self, ...)
-end)
 
 initProceduralDrawings()
 
 local stepConn = RunService.Heartbeat:Connect(function(dt)
     if fluxState.Destroyed then return end
     Camera = Workspace.CurrentCamera or Camera
-    aimTick(dt)
     aimScan()
     combatFrame()
     runMeleeAura()
@@ -5504,7 +5480,7 @@ local EngineAPI = {
 function EngineAPI.shutdown()
     pcall(function() stepConn:Disconnect() end)
     pcall(function() renderConn:Disconnect() end)
-    pcall(function() RunService:UnbindFromRenderStep("FluxAimCamera") end)
+    pcall(aimShutdown)
     pcall(setFpsBoost, false)
     pcall(function()
         if speedConn then
@@ -15024,7 +15000,7 @@ local Menu = (function()
 ]]
 
 local SOURCES = {
-    "https://raw.githubusercontent.com/jaylensotufffff/aether-ui-release-v1.00/main/library.lua",
+    "https://raw.githubusercontent.com/Managers223/FluxHUB/refs/heads/main/lib",
 }
 
 local Library
@@ -15071,6 +15047,16 @@ for name in pairs(presets.killSound) do
 end
 table.sort(killSoundNames)
 
+-- Window defaults: square frame, solid dark-blue surface, no animated logo backdrop.
+local WINDOW_SIZE = 800
+local WINDOW_BG = Color3.fromRGB(10, 22, 48)
+pcall(function()
+    Library:SetThemeColor("Bg", WINDOW_BG)
+    if Library.Themes and Library.Themes.Dark then
+        Library.Themes.Dark.Bg = WINDOW_BG
+    end
+end)
+
 local Window = Library:CreateWindow({
     Title = Flux.Brand,
     Subtitle = "v" .. Flux.Version .. "  ·  discord.gg/pGZCyjeTfU",
@@ -15079,6 +15065,8 @@ local Window = Library:CreateWindow({
     ToggleKey = Enum.KeyCode.RightShift,
     Sidebar = "full",
     Chat = false,
+    Size = UDim2.fromOffset(WINDOW_SIZE, WINDOW_SIZE),
+    AnimatedBackground = false,
 })
 Flux.Window = Window
 
@@ -15343,11 +15331,19 @@ local aimbot = tab("Combat", "crosshair")
 left(aimbot, "Aimbot", "crosshair", {
     { "toggle", "aimbot_enabled", "Enable aimbot" },
     { "key", "aimbot_active", "Aim key (hold)", "MB2", "Hold" },
-    { "slider", "aimbot_snap_speed", "Aim speed", 60, 1, 100, 0, nil, suffix = "%" },
+    { "drop", "aimbot_part", "Part", { "Head", "HumanoidRootPart", "UpperTorso", "LowerTorso", "Random" }, "Head" },
+    { "toggle", "aimbot_closest_part", "Closest part" },
+    { "toggle", "aimbot_follow_gunpoint", "Follow gunpoint" },
+    { "drop", "aimbot_on_scope", "On scope", { "Off", "Enable on scope", "Disable on scope" }, "Off" },
     { "slider", "aimbot_radius_smoothed", "Aimbot FOV", 180, 20, 800 },
-    { "slider", "aimbot_lead", "Target lead", 25, 0, 100, 0, nil, suffix = "%" },
+    { "slider", "aimbot_smoothness", "Smoothness", 0.1, 0.01, 1, 2 },
+    { "slider", "aimbot_reaction", "Reaction time", 0, 0, 0.5, 2, nil, suffix = "s" },
+    { "color", "aimbot_fov_color", "FOV color", Color3.fromRGB(120, 180, 255) },
+    { "toggle", "aimbot_fov_filled", "Filled FOV" },
     { "toggle", "aimbot_visualise_range", "Visualise aimbot FOV" },
-    { "toggle", "aim_visible_only", "Visible targets only", true },
+    { "toggle", "aimbot_check_shield", "Ignore shielded targets" },
+    { "toggle", "aimbot_check_katana", "Avoid katana deflect" },
+    { "toggle", "aimbot_check_wall", "Wall check (visible only)" },
 })
 
 right(aimbot, "Targeting", "list-filter", {
@@ -15360,7 +15356,9 @@ right(aimbot, "Targeting", "list-filter", {
 
 left(aimbot, "Silent aim", "target", {
     { "toggle", "silent_aim_enabled", "Enable silent aim" },
-    { "toggle", "silent_aim_anywhere", "Silent across the whole screen", true },
+    { "drop", "silent_part", "Part", { "Head", "HumanoidRootPart", "UpperTorso", "LowerTorso", "Random" }, "Head" },
+    { "toggle", "silent_closest_part", "Closest part" },
+    { "toggle", "silent_follow_gunpoint", "Follow gunpoint" },
     { "slider", "fov_radius_smoothed", "FOV radius", 300, 10, 1200 },
     { "color", "fov_color", "FOV color", Color3.fromRGB(255, 65, 65) },
     { "toggle", "fov_filled", "Filled FOV" },
@@ -15369,16 +15367,22 @@ left(aimbot, "Silent aim", "target", {
     { "toggle", "silent_aim_visualise_range", "Visualise FOV" },
     { "slider", "hit_chance", "Hit chance", 100, 1, 100, 0, nil, suffix = "%" },
     { "toggle", "silent_no_spread", "Remove weapon spread" },
-    { "toggle", "riot_shield_check", "Ignore shielded targets" },
-    { "toggle", "avoid_katana", "Avoid katana deflect" },
+    { "toggle", "silent_check_shield", "Ignore shielded targets" },
+    { "toggle", "silent_check_katana", "Avoid katana deflect" },
+    { "toggle", "silent_check_wall", "Wall check (visible only)" },
 })
 
 left(aimbot, "Trigger bot", "zap", {
     { "toggle", "triggerbot_enabled", "Enable trigger bot" },
-    { "slider", "triggerbot_range", "Reach", 500, 50, 1000 },
     { "slider", "triggerbot_reaction", "Reaction time", 0.05, 0, 0.5, 2, nil, suffix = "s" },
     { "slider", "triggerbot_delay", "Shot interval", 0.1, 0.02, 1, 2, nil, suffix = "s" },
     { "toggle", "triggerbot_team_check", "Ignore teammates", true },
+    { "toggle", "triggerbot_whitelist", "Hitboxes only", true },
+    { "toggle", "triggerbot_disable_on_scope", "Pause while aiming" },
+    { "toggle", "triggerbot_sniper_scoped", "Sniper: scoped only" },
+    { "toggle", "triggerbot_check_shield", "Ignore shielded targets" },
+    { "toggle", "triggerbot_check_katana", "Avoid katana deflect" },
+    { "toggle", "triggerbot_check_wall", "Wall check (visible only)" },
     { "label", "Fires on its own once the crosshair is on an enemy." },
 })
 
